@@ -1,0 +1,1 @@
+{"adapter":"cyber-costume-pack","base_model":"SDXL","type":"lora-config-demo","trigger":"cybercostume","rank":16,"note":"Demo adapter config for Adapter Bazaar. Replace with a real .safetensors LoRA file; its SHA-256 is what gets published on-chain."}
