@@ -61,5 +61,14 @@ It is a demo config, labelled as such, standing in for a real
 
 ## Deployment
 
-- Testnet (Onyx): pending wallet.
-- Mainnet: pending wallet + GNOT.
+- Testnet (Onyx): **live** — https://onyx.testnets.gno.land/r/g1f76sgl70g4fv9c6ut6nsup6h6z9g8ylyjw96l7/adapterbazaar
+  (path `gno.land/r/g1f76sgl70g4fv9c6ut6nsup6h6z9g8ylyjw96l7/adapterbazaar`,
+  deploy tx `Op7GXNZSbDnmXJ5C/YPxaTYbF4TNVDy5P4nJK/TwjwY=`, GPAS-enabled).
+  Seeded: Cyber Costume Pack (2 GNOT) + Watercolor Storybook (1 GNOT),
+  both with download URLs; second account bought #1 for exactly 2 GNOT
+  (tx `55iv4WjyE3SjOzbktGLUcxWHddjQwVbF/ZT30QXSkxk=`) and rated 5 stars.
+  `HasAccess(1, buyer)` = true, `Stats()` = 2 listings / 1 sale / 2 GNOT.
+  Note: storage deposit needed `-max-deposit 6000000ugnot` (chain required
+  4,056,400 ugnot for 40,564 bytes; a 4,000,000 cap was refused by GPAS).
+- Mainnet: not deployed — no mainnet GNOT before the deadline (missed the
+  screening batches). Same package deploys unchanged once funded.

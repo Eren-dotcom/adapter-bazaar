@@ -29,6 +29,9 @@ not just the latest.
 Built for the Gnome Tavern Hackathon (Gno.land, DoraHacks). Not an official
 Gno.land product.
 
+**Live on Onyx testnet:** https://onyx.testnets.gno.land/r/g1f76sgl70g4fv9c6ut6nsup6h6z9g8ylyjw96l7/adapterbazaar
+— 2 seeded listings, a real 2 GNOT sale and a 5-star rating on-chain.
+
 ## How it works
 
 1. **Creator** hashes the adapter file (`sha256sum file.safetensors`),
@@ -107,7 +110,7 @@ gnokey maketx addpkg \
   -pkgpath "gno.land/r/<your-g1-address>/adapterbazaar" \
   -pkgdir ./deploy \
   -gas-fee 60000ugnot -gas-wanted 60000000 \
-  -max-deposit 4000000ugnot \
+  -max-deposit 6000000ugnot \
   -chainid onyx-1 -remote https://rpc.onyx.testnets.gno.land:443 \
   <your-key>
 ```
