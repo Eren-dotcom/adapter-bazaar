@@ -4,23 +4,33 @@
 //
 // The adapter file itself stays off-chain. What lives on-chain is the
 // part that needs trust: the SHA-256 hash of the file, its version
-// history, the price, the payment split (90% creator / 10% bazaar fee),
-// who bought a licence, and buyer ratings. A buyer downloads the file
-// from wherever the creator hosts it and checks it against the hash
-// recorded here, so a swapped or corrupted file is detectable.
+// history, the download/preview URLs, the price, the payment split
+// (90% creator / 10% bazaar fee), who bought a licence, and buyer
+// ratings. A buyer downloads the file from the creator's URL and checks
+// it against the hash recorded here, so a swapped or corrupted file is
+// detectable even if the hosting changes.
 //
 // Buy once: a purchase is a lifetime licence for that adapter,
 // including later versions. The version bought is recorded for
 // provenance. Each buyer holds exactly one rating, which they may
-// change; ratings cannot be stacked by rating repeatedly.
+// change; ratings cannot be stacked by rating repeatedly. One rating
+// per address is all a chain can enforce: a determined creator can
+// still rate their own work from a second address, so treat ratings
+// on free listings as a weak signal.
 //
 // Payments are exact: BuyAdapter requires precisely Price ugnot
 // attached to a direct user call, so no overpayment can be stranded in
-// the realm and no other denom can be trapped here.
+// the realm and no other denom can be trapped here. Prices are 0 (free)
+// or a multiple of 10 ugnot, which makes the 90/10 split exact to the
+// ugnot at every price. Coins sent to the realm address by plain bank
+// transfer (not through BuyAdapter) can be rescued by the owner with
+// SweepStuckCoins; sales settle atomically, so the realm never holds
+// escrow.
 package adapterbazaar
 
 import (
 	"strconv"
+	"strings"
 
 	"chain"
 	"chain/banker"
@@ -30,6 +40,8 @@ import (
 // Adapter is one AI adapter listed in the Bazaar.
 // AdapterHash is the SHA-256 of the adapter file (64 hex chars).
 // PreviewHash is the SHA-256 of the preview image or video, or empty.
+// DownloadURL/PreviewURL are where the files are hosted (https only);
+// the hashes above are what make those URLs trustworthy.
 type Adapter struct {
 	ID          int
 	Creator     address
@@ -37,6 +49,8 @@ type Adapter struct {
 	BaseModel   string
 	AdapterHash string
 	PreviewHash string
+	DownloadURL string
+	PreviewURL  string
 	Description string
 	Price       int64 // in ugnot, 1 GNOT = 1000000 ugnot
 	Version     int
@@ -52,27 +66,33 @@ const (
 	maxNameLen  = 80
 	maxModelLen = 64
 	maxDescLen  = 500
+	maxURLLen   = 300
 	feePercent  = 10
 	hashHexLen  = 64
+	pageSize    = 20 // listings per Render page
+	maxPageLen  = 50 // max items per ListAdaptersPage call
 )
 
 var (
-	owner    address
-	adapters []Adapter
+	owner        address
+	pendingOwner address
+	adapters     []Adapter
 	// purchases key is "adapterID:buyer" -> version bought (0 = none)
 	purchases map[string]int
 	// ratings key is "adapterID:buyer" -> stars given (0 = none)
 	ratings map[string]int
 	// versions key is "adapterID:version" -> adapter file hash
 	versions map[string]string
+	// lifetime counters, for indexers and usage reporting
+	totalSales       int
+	totalVolumeUgnot int64
 )
 
 func init(cur realm) {
 	// The deployer becomes the bazaar owner (fee recipient). This is
 	// the only moment cur.Previous() is the deployer. Under `gno test`
-	// there is no deployer and owner stays empty; BuyAdapter then pays
-	// the fee share to the creator instead of sending to an empty
-	// address.
+	// there is no deployer and owner stays empty; paid sales then fail
+	// closed instead of sending the fee nowhere.
 	owner = cur.Previous().Address()
 	adapters = []Adapter{}
 	purchases = make(map[string]int)
@@ -83,8 +103,18 @@ func init(cur realm) {
 // Owner returns the bazaar owner (the deployer), who receives the fee.
 func Owner() address { return owner }
 
+// PendingOwner returns the address that must call AcceptOwnership to
+// complete an ownership transfer, or empty if none is pending.
+func PendingOwner() address { return pendingOwner }
+
 // Count returns how many adapters have ever been published.
 func Count() int { return len(adapters) }
+
+// Stats returns lifetime totals: listings, licences sold, and gross
+// volume in ugnot.
+func Stats() (listings int, sales int, volumeUgnot int64) {
+	return len(adapters), totalSales, totalVolumeUgnot
+}
 
 func purchaseKey(id int, buyer address) string {
 	return strconv.Itoa(id) + ":" + string(buyer)
@@ -107,6 +137,33 @@ func isHash(s string) bool {
 	return true
 }
 
+// checkPrice enforces 0 (free) or a multiple of 10 ugnot, so the
+// 90/10 split is exact at every price, never floored.
+func checkPrice(price int64) {
+	if price < 0 || price > maxPrice {
+		panic("price out of range")
+	}
+	if price%10 != 0 {
+		panic("price must be 0 (free) or a multiple of 10 ugnot, so the 90/10 split is exact")
+	}
+}
+
+// checkURL allows empty, or an https URL with no characters that could
+// break out of plain-text rendering.
+func checkURL(u string) {
+	if u == "" {
+		return
+	}
+	if len(u) > maxURLLen || !strings.HasPrefix(u, "https://") || len(u) <= len("https://") {
+		panic("URL must be empty or https://..., max 300 chars")
+	}
+	for _, r := range u {
+		if r <= ' ' || r == '"' || r == '\'' || r == '`' || r == '<' || r == '>' || r == '\\' {
+			panic("URL contains invalid characters")
+		}
+	}
+}
+
 func checkListing(name, baseModel, adapterHash, previewHash, description string, price int64) {
 	if name == "" || len(name) > maxNameLen {
 		panic("name required, max 80 chars")
@@ -123,9 +180,7 @@ func checkListing(name, baseModel, adapterHash, previewHash, description string,
 	if len(description) > maxDescLen {
 		panic("description max 500 chars")
 	}
-	if price < 0 || price > maxPrice {
-		panic("price out of range")
-	}
+	checkPrice(price)
 }
 
 // mustNoCoins rejects coins attached to a non-payable call, so nothing
@@ -138,23 +193,62 @@ func mustNoCoins() {
 
 // PublishAdapter creates a new listing and returns its ID (from 1).
 // Price is in ugnot: 25000000 = 25 GNOT. Price 0 lists it free.
+// After publishing, point buyers at the file with SetDownloadURL.
 func PublishAdapter(cur realm, name, baseModel, adapterHash, previewHash, description string, price int64) int {
 	mustNoCoins()
 	checkListing(name, baseModel, adapterHash, previewHash, description, price)
+	creator := cur.Previous().Address()
 	id := len(adapters) + 1
 	adapters = append(adapters, Adapter{
-		ID: id, Creator: cur.Previous().Address(), Name: name,
+		ID: id, Creator: creator, Name: name,
 		BaseModel: baseModel, AdapterHash: adapterHash,
 		PreviewHash: previewHash, Description: description,
 		Price: price, Version: 1, Active: true,
 	})
 	versions[versionKey(id, 1)] = adapterHash
+	chain.Emit("AdapterPublished",
+		"id", strconv.Itoa(id),
+		"creator", string(creator),
+		"price", strconv.FormatInt(price, 10))
 	return id
+}
+
+// SetDownloadURL sets where buyers download the adapter file. Only the
+// creator. The on-chain SHA-256 hash is what buyers verify against, so
+// moving hosts later is safe: update the URL, the hash still pins the
+// exact file.
+func SetDownloadURL(cur realm, id int, url string) {
+	mustNoCoins()
+	a := getAdapterOrPanic(id)
+	if cur.Previous().Address() != a.Creator {
+		panic("only creator can set download URL")
+	}
+	checkURL(url)
+	a.DownloadURL = url
+	adapters[id-1] = a
+	chain.Emit("DownloadURLSet", "id", strconv.Itoa(id))
+}
+
+// SetPreviewURL sets where the preview image/video is hosted. Only the
+// creator; verify it against PreviewHash.
+func SetPreviewURL(cur realm, id int, url string) {
+	mustNoCoins()
+	a := getAdapterOrPanic(id)
+	if cur.Previous().Address() != a.Creator {
+		panic("only creator can set preview URL")
+	}
+	checkURL(url)
+	a.PreviewURL = url
+	adapters[id-1] = a
+	chain.Emit("PreviewURLSet", "id", strconv.Itoa(id))
 }
 
 // PublishVersion adds a new version of an adapter. Only its creator.
 // newPrice < 0 keeps the current price. Existing buyers keep access:
-// a purchase is a lifetime licence, including later versions.
+// a purchase is a lifetime licence, including later versions. Works
+// while deactivated, so a creator can prepare an update off-sale;
+// every version's hash stays on record, so the file cannot be swapped
+// silently.
 func PublishVersion(cur realm, id int, newHash string, newPrice int64) {
 	mustNoCoins()
 	a := getAdapterOrPanic(id)
@@ -164,8 +258,8 @@ func PublishVersion(cur realm, id int, newHash string, newPrice int64) {
 	if !isHash(newHash) {
 		panic("newHash must be SHA-256 of the file, 64 hex chars")
 	}
-	if newPrice > maxPrice {
-		panic("price out of range")
+	if newPrice >= 0 {
+		checkPrice(newPrice)
 	}
 	a.Version++
 	a.AdapterHash = newHash
@@ -174,6 +268,9 @@ func PublishVersion(cur realm, id int, newHash string, newPrice int64) {
 	}
 	adapters[id-1] = a
 	versions[versionKey(id, a.Version)] = newHash
+	chain.Emit("VersionPublished",
+		"id", strconv.Itoa(id),
+		"version", strconv.Itoa(a.Version))
 }
 
 // BuyAdapter buys a lifetime licence for an adapter. Attach exactly
@@ -207,11 +304,21 @@ func BuyAdapter(cur realm, id int) {
 	} else if len(sent) != 1 || sent[0].Denom != denom || sent[0].Amount != a.Price {
 		panic("attach exactly the price in ugnot: " + strconv.FormatInt(a.Price, 10) + "ugnot")
 	}
+	if a.Price > 0 && owner == address("") {
+		panic("bazaar owner not initialised")
+	}
 
 	// Effects before payment.
 	purchases[purchaseKey(id, caller)] = a.Version
 	a.Sales++
 	adapters[id-1] = a
+	totalSales++
+	totalVolumeUgnot += a.Price
+	chain.Emit("AdapterPurchased",
+		"id", strconv.Itoa(id),
+		"buyer", string(caller),
+		"price", strconv.FormatInt(a.Price, 10),
+		"version", strconv.Itoa(a.Version))
 
 	if a.Price == 0 {
 		return
@@ -219,7 +326,8 @@ func BuyAdapter(cur realm, id int) {
 	fee := a.Price * feePercent / 100
 	creatorShare := a.Price - fee
 	feeTo := owner
-	if feeTo == address("") || feeTo == a.Creator {
+	if feeTo == a.Creator {
+		// Owner selling their own adapter: no fee to self.
 		creatorShare = a.Price
 		fee = 0
 	}
@@ -254,10 +362,16 @@ func RateAdapter(cur realm, id int, stars int) {
 	}
 	ratings[key] = stars
 	adapters[id-1] = a
+	chain.Emit("AdapterRated",
+		"id", strconv.Itoa(id),
+		"buyer", string(caller),
+		"stars", strconv.Itoa(stars))
 }
 
 // HasAccess reports whether buyer holds a licence for the adapter.
-// Off-chain download gates can query this for any address.
+// An off-chain download gate must derive the buyer address from a
+// signed wallet request, never from a supplied parameter, or anyone
+// could claim someone else's licence.
 func HasAccess(id int, buyer address) bool {
 	return purchases[purchaseKey(id, buyer)] != 0
 }
@@ -272,11 +386,62 @@ func RatingOf(id int, buyer address) int {
 	return ratings[purchaseKey(id, buyer)]
 }
 
+// LicensesOf returns the adapter IDs buyer holds licences for.
+func LicensesOf(buyer address) []int {
+	out := []int{}
+	for _, a := range adapters {
+		if purchases[purchaseKey(a.ID, buyer)] != 0 {
+			out = append(out, a.ID)
+		}
+	}
+	return out
+}
+
 // GetAdapter returns one adapter by ID.
 func GetAdapter(id int) Adapter { return getAdapterOrPanic(id) }
 
-// ListAdapters returns every adapter, including deactivated ones.
-func ListAdapters() []Adapter { return adapters }
+// ListAdapters returns a copy of every adapter, including deactivated
+// ones. For large catalogues prefer ListAdaptersPage.
+func ListAdapters() []Adapter {
+	out := make([]Adapter, len(adapters))
+	copy(out, adapters)
+	return out
+}
+
+// ListAdaptersPage returns a bounded slice of the catalogue.
+// offset is 0-based; limit is capped at 50.
+func ListAdaptersPage(offset int, limit int) []Adapter {
+	if offset < 0 {
+		offset = 0
+	}
+	if limit < 1 || limit > maxPageLen {
+		limit = maxPageLen
+	}
+	if offset >= len(adapters) {
+		return []Adapter{}
+	}
+	end := offset + limit
+	if end > len(adapters) {
+		end = len(adapters)
+	}
+	out := make([]Adapter, end-offset)
+	copy(out, adapters[offset:end])
+	return out
+}
+
+// ListByCreator returns every adapter published by creator.
+func ListByCreator(creator address) []Adapter {
+	out := []Adapter{}
+	for _, a := range adapters {
+		if a.Creator == creator {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// VersionCount returns how many versions an adapter has.
+func VersionCount(id int) int { return getAdapterOrPanic(id).Version }
 
 // GetVersionHash returns the file hash recorded for a version, so a
 // buyer can verify a download of any version, not just the latest.
@@ -313,7 +478,11 @@ func Reactivate(cur realm, id int) {
 	adapters[id-1] = a
 }
 
-// TransferOwnership hands the bazaar (and its fee) to a new owner.
+// TransferOwnership starts a two-step handover: it records the pending
+// owner, who must call AcceptOwnership to complete it. A typo'd
+// address can never take the bazaar, because nobody can accept from
+// an address they do not control. Calling again replaces the pending
+// owner.
 func TransferOwnership(cur realm, newOwner address) {
 	mustNoCoins()
 	if owner == address("") || cur.Previous().Address() != owner {
@@ -322,7 +491,37 @@ func TransferOwnership(cur realm, newOwner address) {
 	if !newOwner.IsValid() {
 		panic("invalid address")
 	}
-	owner = newOwner
+	pendingOwner = newOwner
+	chain.Emit("OwnershipTransferStarted", "pendingOwner", string(newOwner))
+}
+
+// AcceptOwnership completes a pending ownership transfer. Only the
+// pending owner can call it.
+func AcceptOwnership(cur realm) {
+	mustNoCoins()
+	if pendingOwner == address("") || cur.Previous().Address() != pendingOwner {
+		panic("no pending transfer for caller")
+	}
+	owner = pendingOwner
+	pendingOwner = address("")
+	chain.Emit("OwnershipTransferred", "owner", string(owner))
+}
+
+// SweepStuckCoins rescues coins sent to the realm address by plain
+// bank transfer, outside BuyAdapter. Owner only. Sales settle
+// atomically and the realm holds no escrow, so anything sitting in
+// the realm balance arrived by mistake.
+func SweepStuckCoins(cur realm) {
+	mustNoCoins()
+	if owner == address("") || cur.Previous().Address() != owner {
+		panic("only owner")
+	}
+	balance := banker.NewReadonlyBanker().GetCoins(cur.Address())
+	if len(balance) == 0 {
+		panic("nothing to sweep")
+	}
+	banker.NewBanker(banker.BankerTypeRealmSend, cur).SendCoins(cur.Address(), owner, balance)
+	chain.Emit("StuckCoinsSwept", "denoms", strconv.Itoa(len(balance)))
 }
 
 func getAdapterOrPanic(id int) Adapter {
@@ -356,15 +555,21 @@ func formatGNOT(ugnot int64) string {
 }
 
 // escapeMD neutralises markdown in user-supplied text so a listing
-// cannot inject headings, links or images into the gnoweb page.
+// cannot inject headings, links, images or layout into the gnoweb
+// page. Rune-safe: non-ASCII text (Hindi, emoji) passes through
+// intact. Newlines become spaces, so no line-start construct (list,
+// rule, heading) can be injected.
 func escapeMD(s string) string {
 	out := ""
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '\\', '`', '*', '_', '[', ']', '(', ')', '#', '<', '>', '|', '\n', '\r':
-			out += "\\"
+	for _, r := range s {
+		switch r {
+		case '\n', '\r', '\t':
+			out += " "
+		case '\\', '`', '*', '_', '[', ']', '(', ')', '#', '<', '>', '|', '!', '~', '&':
+			out += "\\" + string(r)
+		default:
+			out += string(r)
 		}
-		out += string(s[i])
 	}
 	return out
 }
@@ -372,6 +577,9 @@ func escapeMD(s string) string {
 func renderAdapter(a Adapter) string {
 	avg := avgRatingX10(a)
 	out := "### " + strconv.Itoa(a.ID) + ". " + escapeMD(a.Name) + "\n\n"
+	if !a.Active {
+		out += "**Not currently for sale.** Existing licences still work.\n\n"
+	}
 	out += "- Base model: " + escapeMD(a.BaseModel) + "\n"
 	if a.Price == 0 {
 		out += "- Price: free\n"
@@ -383,47 +591,93 @@ func renderAdapter(a Adapter) string {
 		" (" + strconv.Itoa(a.RatingCount) + " ratings)\n"
 	out += "- Creator: " + string(a.Creator) + "\n"
 	out += "- Adapter SHA-256: `" + a.AdapterHash + "`\n"
+	if a.DownloadURL != "" {
+		out += "- Download: " + escapeMD(a.DownloadURL) + "\n"
+	}
 	if a.PreviewHash != "" {
 		out += "- Preview SHA-256: `" + a.PreviewHash + "`\n"
+	}
+	if a.PreviewURL != "" {
+		out += "- Preview: " + escapeMD(a.PreviewURL) + "\n"
 	}
 	out += "- Description: " + escapeMD(a.Description) + "\n\n"
 	return out
 }
 
-// Render is the gnoweb frontend. "" lists every adapter for sale;
-// "adapter/<id>" shows one adapter.
+// Render is the gnoweb frontend. "" (or "page/<n>") lists adapters
+// for sale, 20 per page; "adapter/<id>" shows one adapter.
 func Render(path string) string {
-	if len(path) > 8 && path[:8] == "adapter/" {
-		id, err := strconv.Atoi(path[8:])
+	if strings.HasPrefix(path, "adapter/") {
+		id, err := strconv.Atoi(path[len("adapter/"):])
 		if err != nil || id < 1 || id > len(adapters) {
 			return "# Adapter Bazaar\n\nAdapter not found.\n"
 		}
 		return "# Adapter Bazaar\n\n" + renderAdapter(adapters[id-1])
 	}
+	page := 1
+	if strings.HasPrefix(path, "page/") {
+		n, err := strconv.Atoi(path[len("page/"):])
+		if err != nil || n < 1 {
+			return "# Adapter Bazaar\n\nPage not found.\n"
+		}
+		page = n
+	} else if path != "" {
+		return "# Adapter Bazaar\n\nPage not found. Try the catalogue root, page/<n>, or adapter/<id>.\n"
+	}
+
+	active := []Adapter{}
+	for _, a := range adapters {
+		if a.Active {
+			active = append(active, a)
+		}
+	}
+	pages := (len(active) + pageSize - 1) / pageSize
+	if pages == 0 {
+		pages = 1
+	}
+	if page > pages {
+		return "# Adapter Bazaar\n\nPage not found. The catalogue has " + strconv.Itoa(pages) + " page(s).\n"
+	}
+
 	out := "# Adapter Bazaar\n\n"
 	out += "Buy once. Plug in anywhere. Small AI adapters for new styles and costumes, without retraining the big model.\n\n"
-	out += "How it works: a creator publishes the SHA-256 hash and price of an adapter file. " +
+	out += "How it works: a creator publishes the SHA-256 hash, download URL and price of an adapter file. " +
 		"A buyer pays GNOT and the realm splits it 90% to the creator, 10% bazaar fee, in the same transaction. " +
 		"The purchase is a lifetime licence, including later versions, and the buyer can rate the adapter. " +
 		"The file stays off-chain; verify your download against the hash recorded here.\n\n"
-	out += "## Adapters for sale\n\n"
-	shown := 0
-	for _, a := range adapters {
-		if !a.Active {
-			continue
+	listings, sales, volume := Stats()
+	out += "Listings: " + strconv.Itoa(listings) + " | Licences sold: " + strconv.Itoa(sales) +
+		" | Volume: " + formatGNOT(volume) + " GNOT\n\n"
+	out += "## Adapters for sale (page " + strconv.Itoa(page) + " of " + strconv.Itoa(pages) + ")\n\n"
+	if len(active) == 0 {
+		if len(adapters) == 0 {
+			out += "No adapters yet. Be the first to publish.\n\n"
+		} else {
+			out += "No adapters currently for sale.\n\n"
 		}
-		out += renderAdapter(a)
-		shown++
-	}
-	if shown == 0 {
-		out += "No adapters yet. Be the first to publish.\n\n"
+	} else {
+		start := (page - 1) * pageSize
+		end := start + pageSize
+		if end > len(active) {
+			end = len(active)
+		}
+		for _, a := range active[start:end] {
+			out += renderAdapter(a)
+		}
+		if page < pages {
+			out += "More adapters: open `page/" + strconv.Itoa(page+1) + "`.\n\n"
+		}
 	}
 	out += "## For buyers\n\n"
 	out += "Call `BuyAdapter(ID)` with exactly the price attached in ugnot. " +
-		"Then `HasAccess(ID, yourAddress)` confirms your licence, and `RateAdapter(ID, stars)` rates it 1 to 5.\n\n"
+		"Then `HasAccess(ID, yourAddress)` confirms your licence, `LicensesOf(yourAddress)` lists everything you own, " +
+		"and `RateAdapter(ID, stars)` rates it 1 to 5. Download from the listing URL and check the file's SHA-256 " +
+		"against the hash above before use.\n\n"
 	out += "## For creators\n\n"
-	out += "Call `PublishAdapter(name, baseModel, adapterHash, previewHash, description, price)`. " +
-		"Hashes are SHA-256 of your files, 64 hex chars. Price is in ugnot (1000000 ugnot = 1 GNOT); 0 lists it free. " +
+	out += "Call `PublishAdapter(name, baseModel, adapterHash, previewHash, description, price)`, then " +
+		"`SetDownloadURL(ID, url)` and `SetPreviewURL(ID, url)`. " +
+		"Hashes are SHA-256 of your files, 64 hex chars. Price is in ugnot (1000000 ugnot = 1 GNOT), " +
+		"0 for free, otherwise a multiple of 10 so the 90/10 split is exact. " +
 		"Ship updates with `PublishVersion(ID, newHash, newPrice)`; existing buyers keep access.\n"
 	return out
 }
