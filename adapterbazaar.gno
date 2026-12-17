@@ -574,22 +574,48 @@ func escapeMD(s string) string {
 	return out
 }
 
+// stars renders an average rating (x10) as five stars, e.g. 45 ->
+// "★★★★☆". No ratings yet renders as empty stars.
+func stars(avgX10 int) string {
+	full := (avgX10 + 5) / 10
+	if full > 5 {
+		full = 5
+	}
+	out := ""
+	for i := 0; i < 5; i++ {
+		if i < full {
+			out += "★"
+		} else {
+			out += "☆"
+		}
+	}
+	return out
+}
+
+func priceText(a Adapter) string {
+	if a.Price == 0 {
+		return "Free"
+	}
+	return formatGNOT(a.Price) + " GNOT"
+}
+
 func renderAdapter(a Adapter) string {
 	avg := avgRatingX10(a)
 	out := "### " + strconv.Itoa(a.ID) + ". " + escapeMD(a.Name) + "\n\n"
 	if !a.Active {
-		out += "**Not currently for sale.** Existing licences still work.\n\n"
+		out += "> **Not currently for sale.** Existing licences still work.\n\n"
 	}
-	out += "- Base model: " + escapeMD(a.BaseModel) + "\n"
-	if a.Price == 0 {
-		out += "- Price: free\n"
-	} else {
-		out += "- Price: " + formatGNOT(a.Price) + " GNOT (" + strconv.FormatInt(a.Price, 10) + " ugnot)\n"
+	if a.Description != "" {
+		out += escapeMD(a.Description) + "\n\n"
 	}
-	out += "- Version: v" + strconv.Itoa(a.Version) + " | Sales: " + strconv.Itoa(a.Sales) + "\n"
-	out += "- Rating: " + strconv.Itoa(avg/10) + "." + strconv.Itoa(avg%10) +
-		" (" + strconv.Itoa(a.RatingCount) + " ratings)\n"
-	out += "- Creator: " + string(a.Creator) + "\n"
+	out += "| Price | Base model | Version | Sales | Rating |\n"
+	out += "|---|---|---|---|---|\n"
+	out += "| **" + priceText(a) + "** | " + escapeMD(a.BaseModel) +
+		" | v" + strconv.Itoa(a.Version) +
+		" | " + strconv.Itoa(a.Sales) +
+		" | " + stars(avg) + " " + strconv.Itoa(avg/10) + "." + strconv.Itoa(avg%10) +
+		" (" + strconv.Itoa(a.RatingCount) + ") |\n\n"
+	out += "- Creator: `" + string(a.Creator) + "`\n"
 	out += "- Adapter SHA-256: `" + a.AdapterHash + "`\n"
 	if a.DownloadURL != "" {
 		out += "- Download: " + escapeMD(a.DownloadURL) + "\n"
@@ -600,7 +626,24 @@ func renderAdapter(a Adapter) string {
 	if a.PreviewURL != "" {
 		out += "- Preview: " + escapeMD(a.PreviewURL) + "\n"
 	}
-	out += "- Description: " + escapeMD(a.Description) + "\n\n"
+	out += "\n**Buy it** (exact price attached, lifetime licence):\n\n"
+	out += "```\nBuyAdapter(" + strconv.Itoa(a.ID) + ")"
+	if a.Price > 0 {
+		out += "  with -send " + strconv.FormatInt(a.Price, 10) + "ugnot"
+	}
+	out += "\n```\n\n---\n\n"
+	return out
+}
+
+const logoURL = "https://raw.githubusercontent.com/Eren-dotcom/adapter-bazaar/main/logo.png"
+
+func renderHeader() string {
+	out := "![Adapter Bazaar logo](" + logoURL + ")\n\n"
+	out += "# Adapter Bazaar\n\n"
+	out += "**Buy once. Plug in anywhere.**\n\n"
+	out += "Small AI adapters (LoRA-style add-ons) that give a base model a new style or costume, " +
+		"without retraining the big model. The file stays off-chain where creators already host it; " +
+		"the hash, the licence, and the payment live here on Gno.land.\n\n"
 	return out
 }
 
@@ -610,19 +653,31 @@ func Render(path string) string {
 	if strings.HasPrefix(path, "adapter/") {
 		id, err := strconv.Atoi(path[len("adapter/"):])
 		if err != nil || id < 1 || id > len(adapters) {
-			return "# Adapter Bazaar\n\nAdapter not found.\n"
+			return renderHeader() + "Adapter not found. Open the catalogue root to browse listings.\n"
 		}
-		return "# Adapter Bazaar\n\n" + renderAdapter(adapters[id-1])
+		a := adapters[id-1]
+		out := renderHeader()
+		out += renderAdapter(a)
+		out += "## After you buy\n\n"
+		out += "1. Download the file from the listing URL above.\n"
+		out += "2. Verify it: `sha256sum <file>` must equal the Adapter SHA-256 above. " +
+			"If it differs, the file was swapped or corrupted — do not use it.\n"
+		out += "3. Check your licence any time: `HasAccess(" + strconv.Itoa(a.ID) + ", yourAddress)`.\n"
+		out += "4. Rate it 1 to 5: `RateAdapter(" + strconv.Itoa(a.ID) + ", stars)`. " +
+			"One rating per buyer; rating again changes it.\n\n"
+		out += "Your licence is for life and includes later versions. " +
+			"Every version's hash stays on record: `GetVersionHash(" + strconv.Itoa(a.ID) + ", version)`.\n"
+		return out
 	}
 	page := 1
 	if strings.HasPrefix(path, "page/") {
 		n, err := strconv.Atoi(path[len("page/"):])
 		if err != nil || n < 1 {
-			return "# Adapter Bazaar\n\nPage not found.\n"
+			return renderHeader() + "Page not found.\n"
 		}
 		page = n
 	} else if path != "" {
-		return "# Adapter Bazaar\n\nPage not found. Try the catalogue root, page/<n>, or adapter/<id>.\n"
+		return renderHeader() + "Page not found. Try the catalogue root, `page/<n>`, or `adapter/<id>`.\n"
 	}
 
 	active := []Adapter{}
@@ -636,18 +691,19 @@ func Render(path string) string {
 		pages = 1
 	}
 	if page > pages {
-		return "# Adapter Bazaar\n\nPage not found. The catalogue has " + strconv.Itoa(pages) + " page(s).\n"
+		return renderHeader() + "Page not found. The catalogue has " + strconv.Itoa(pages) + " page(s).\n"
 	}
 
-	out := "# Adapter Bazaar\n\n"
-	out += "Buy once. Plug in anywhere. Small AI adapters for new styles and costumes, without retraining the big model.\n\n"
-	out += "How it works: a creator publishes the SHA-256 hash, download URL and price of an adapter file. " +
-		"A buyer pays GNOT and the realm splits it 90% to the creator, 10% bazaar fee, in the same transaction. " +
-		"The purchase is a lifetime licence, including later versions, and the buyer can rate the adapter. " +
-		"The file stays off-chain; verify your download against the hash recorded here.\n\n"
+	out := renderHeader()
 	listings, sales, volume := Stats()
-	out += "Listings: " + strconv.Itoa(listings) + " | Licences sold: " + strconv.Itoa(sales) +
-		" | Volume: " + formatGNOT(volume) + " GNOT\n\n"
+	out += "| Listings | Licences sold | Volume |\n|---|---|---|\n"
+	out += "| " + strconv.Itoa(listings) + " | " + strconv.Itoa(sales) +
+		" | " + formatGNOT(volume) + " GNOT |\n\n"
+	out += "## How it works\n\n"
+	out += "1. **Creator** publishes the SHA-256 hash, download URL, and price of an adapter file.\n"
+	out += "2. **Buyer** pays exactly the price. The realm splits it **90% creator / 10% bazaar fee** in the same transaction.\n"
+	out += "3. The purchase is a **lifetime licence**, including later versions, recorded on-chain.\n"
+	out += "4. Buyer downloads the file and verifies it against the hash recorded here.\n\n"
 	out += "## Adapters for sale (page " + strconv.Itoa(page) + " of " + strconv.Itoa(pages) + ")\n\n"
 	if len(active) == 0 {
 		if len(adapters) == 0 {
@@ -668,16 +724,20 @@ func Render(path string) string {
 			out += "More adapters: open `page/" + strconv.Itoa(page+1) + "`.\n\n"
 		}
 	}
-	out += "## For buyers\n\n"
-	out += "Call `BuyAdapter(ID)` with exactly the price attached in ugnot. " +
-		"Then `HasAccess(ID, yourAddress)` confirms your licence, `LicensesOf(yourAddress)` lists everything you own, " +
-		"and `RateAdapter(ID, stars)` rates it 1 to 5. Download from the listing URL and check the file's SHA-256 " +
-		"against the hash above before use.\n\n"
-	out += "## For creators\n\n"
-	out += "Call `PublishAdapter(name, baseModel, adapterHash, previewHash, description, price)`, then " +
-		"`SetDownloadURL(ID, url)` and `SetPreviewURL(ID, url)`. " +
-		"Hashes are SHA-256 of your files, 64 hex chars. Price is in ugnot (1000000 ugnot = 1 GNOT), " +
-		"0 for free, otherwise a multiple of 10 so the 90/10 split is exact. " +
-		"Ship updates with `PublishVersion(ID, newHash, newPrice)`; existing buyers keep access.\n"
+	out += "## How to buy\n\n"
+	out += "Pick an adapter above and call `BuyAdapter(ID)` with exactly its price attached in ugnot " +
+		"(`-send <price>ugnot`; free adapters take no coins). Overpaying, underpaying, the wrong denom, " +
+		"buying twice, and buying your own adapter are all rejected, so no coins can be stranded here.\n\n"
+	out += "Then download from the listing URL and check `sha256sum <file>` against the hash in the listing. " +
+		"`HasAccess(ID, yourAddress)` confirms your licence, `LicensesOf(yourAddress)` lists everything you own, " +
+		"and `RateAdapter(ID, stars)` rates it 1 to 5.\n\n"
+	out += "## How to sell\n\n"
+	out += "1. Hash your file: `sha256sum file.safetensors`.\n"
+	out += "2. `PublishAdapter(name, baseModel, adapterHash, previewHash, description, price)` — " +
+		"price in ugnot (1000000 ugnot = 1 GNOT), 0 for free, otherwise a multiple of 10 so the 90/10 split is exact.\n"
+	out += "3. `SetDownloadURL(ID, url)` and `SetPreviewURL(ID, url)` (https only). " +
+		"The on-chain hash pins the exact file, so you can move hosts later by updating the URL.\n"
+	out += "4. Ship updates with `PublishVersion(ID, newHash, newPrice)`; existing buyers keep access, " +
+		"and every version's hash stays verifiable.\n"
 	return out
 }

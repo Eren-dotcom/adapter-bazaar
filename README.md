@@ -1,5 +1,8 @@
 # Adapter Bazaar
 
+![Adapter Bazaar logo](logo.png)
+
+
 Buy once. Plug in anywhere.
 
 Adapter Bazaar is a marketplace realm on Gno.land for small AI adapters —
@@ -29,7 +32,7 @@ not just the latest.
 Built for the Gnome Tavern Hackathon (Gno.land, DoraHacks). Not an official
 Gno.land product.
 
-**Live on Onyx testnet:** https://onyx.testnets.gno.land/r/g1f76sgl70g4fv9c6ut6nsup6h6z9g8ylyjw96l7/adapterbazaar
+**Live on Onyx testnet:** https://onyx.testnets.gno.land/r/g1f76sgl70g4fv9c6ut6nsup6h6z9g8ylyjw96l7/adapterbazaar/v2
 — 2 seeded listings, a real 2 GNOT sale and a 5-star rating on-chain.
 
 ## How it works

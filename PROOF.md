@@ -61,7 +61,10 @@ It is a demo config, labelled as such, standing in for a real
 
 ## Deployment
 
-- Testnet (Onyx): **live** — https://onyx.testnets.gno.land/r/g1f76sgl70g4fv9c6ut6nsup6h6z9g8ylyjw96l7/adapterbazaar
+- Testnet (Onyx): **live, improved UI** — https://onyx.testnets.gno.land/r/g1f76sgl70g4fv9c6ut6nsup6h6z9g8ylyjw96l7/adapterbazaar/v2
+  (v2 deploy tx `kcvOJ+h5bhDAu9RfOTCu6vQ1r0y8E97cZ3r6Piutt2o=`; same seed/buy/rate
+  flow re-run: 2 listings, 1 sale, 5-star rating. First deployment remains at
+  https://onyx.testnets.gno.land/r/g1f76sgl70g4fv9c6ut6nsup6h6z9g8ylyjw96l7/adapterbazaar)
   (path `gno.land/r/g1f76sgl70g4fv9c6ut6nsup6h6z9g8ylyjw96l7/adapterbazaar`,
   deploy tx `Op7GXNZSbDnmXJ5C/YPxaTYbF4TNVDy5P4nJK/TwjwY=`, GPAS-enabled).
   Seeded: Cyber Costume Pack (2 GNOT) + Watercolor Storybook (1 GNOT),
